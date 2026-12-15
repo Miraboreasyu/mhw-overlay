@@ -111,18 +111,26 @@ void ResetTextureStoreForTests();
 // ---- Win32 UI-Thread -> RenderingThread Keyboard-Only POD Queue + XInput Gamepad ----
 
 enum class InputEventType : uint8_t {
-    Key       = 0,
-    CharUtf16 = 1,
-    Focus     = 2,
+    Key         = 0,
+    CharUtf16   = 1,
+    Focus       = 2,
+    MousePos    = 3,
+    MouseButton = 4,
+    MouseWheel  = 5,
 };
 
 struct InputEvent {
-    InputEventType type = InputEventType::Key;
-    uint8_t        down = 0;      // 1=down/gained-focus, 0=up/lost-focus
-    uint8_t        isRepeat = 0;  // 1=auto-repeat keydown
-    uint32_t       vkCode = 0;    // Win32 VK_*
-    uint32_t       scanCode = 0;  // Win32 scan code
-    uint32_t       charCode = 0;  // UTF-16 code unit for CharUtf16
+    InputEventType type        = InputEventType::Key;
+    uint8_t        down        = 0;      // 1=down/gained-focus, 0=up/lost-focus
+    uint8_t        isRepeat    = 0;      // 1=auto-repeat keydown
+    uint8_t        mouseButton = 0;      // 0=left mouse button
+    uint32_t       vkCode      = 0;      // Win32 VK_*
+    uint32_t       scanCode    = 0;      // Win32 scan code
+    uint32_t       charCode    = 0;      // UTF-16 code unit for CharUtf16
+    float          mouseX      = 0.0f;   // Client X for MousePos/MouseButton/MouseWheel
+    float          mouseY      = 0.0f;   // Client Y for MousePos/MouseButton/MouseWheel
+    float          wheelX      = 0.0f;   // Horizontal wheel delta (in notches)
+    float          wheelY      = 0.0f;   // Vertical wheel delta (in notches)
 };
 
 struct GamepadState {
@@ -160,6 +168,9 @@ struct FrameInputSnapshot {
     float        mouseClientY = 0.0f;
     uint32_t     mouseButtonsMask = 0;       // Bit 0=L, 1=R, 2=M, 3=X1, 4=X2
     bool         gameTextInputActive = false;
+    float        mouseWheelX = 0.0f;
+    float        mouseWheelY = 0.0f;
+    bool         mousePointerActive = false;
 };
 
 struct ImeCaretState {

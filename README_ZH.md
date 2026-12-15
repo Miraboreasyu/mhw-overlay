@@ -22,26 +22,30 @@
   - **内置中文/CJK 字体与分辨率自适应缩放**：Segoe UI 自动合并系统 CJK 字体（`msyh` / `simhei`），按屏幕高度自动缩放。
 - **极简双点 Hook 与高兼容性**：
   - 仅通过原子链式 5 字节 `E9` 跳转 Hook `cD3DRender::present`（`RVA 0x023AA290`）与 `sKeyboard::move`（`RVA 0x022E74F0`）。
-  - 自研 Win32 / XInput / IME 桥接：不写 `SetPropA("IMGUI_CONTEXT")`（与 SharpPluginLoader 完全兼容）、带 WndProc 成环防护、支持 `WM_KEYDOWN` + `WM_SYSKEYDOWN`（`Alt+键`）全局热键（关闭面板时通过 256-bit 无锁位图阻止 `ConsumeKey` 热键泄漏到 `sKeyboard::move`，并在空闲切激活时清空陈旧按键队列）、全程使用 CRT 堆（零 `MtAllocator` 占用）。
-- **纯键盘 + 手柄导航（零鼠标劫持）**：
-  - 原生键盘与 XInput 手柄导航（`ImGuiConfigFlags_NoMouse`）；绝不触碰 `ForceShowCursor`、`sMouse` 或 `WM_MOUSE*`。
+  - 自研 Win32 / XInput / IME 桥接：不写 `SetPropA("IMGUI_CONTEXT")`（与 SharpPluginLoader 完全兼容）、带 WndProc 成环防护、支持 `WM_KEYDOWN` + `WM_SYSKEYDOWN`（`Alt+键`）全局热键（关闭面板时通过 256-bit 无锁位图阻止 `ConsumeKey` 热键泄漏到 `sKeyboard::move`，面板关闭时延迟吞掉尚未松开的手柄按键释放以防串入游戏，并在空闲切激活时清空陈旧按键队列）、全程使用 CRT 堆（零 `MtAllocator` 占用）。
+- **键盘 + 手柄导航 + 面板域安全鼠标滚轮/滚动条/点击交互（零鼠标劫持）**：
+  - 原生键盘与 XInput 手柄导航，并在交互面板打开（且游戏未处于文本输入状态）时安全启用**面板域内鼠标滚轮、14 px 滚动条滑块拖拽与左键点击交互**。
+  - 永久保持 `ImGuiConfigFlags_NoMouseCursorChange`，绝不触碰 `sAppExt+0x2C26`（`ForceShowCursor`）、`sMouse+0xE0` 或 Win32 光标显隐；未拖拽时自动忽略鼠标视角模式隐藏居中锁定的虚拟坐标。
+  - `RenderOverlayHub` 每帧通过 `UpdateInteractivePanelRect()` 发布交互抽屉（及活动弹出菜单）在后缓冲像素空间中的矩形区域：仅当左键点击落在该矩形内时才捕获面板交互，面板外点击以及关闭、置顶只读或纯净截图模式下的所有鼠标事件均原样透传给游戏与其他插件。
+  - 四路 `Content` 内容区滚动：鼠标拖拽滚动条滑块（即使当前焦点在 `Sidebar` 也能直接拖拽并切入 `Content`）、鼠标滚轮（悬停内容区由 ImGui 原生处理，光标隐藏或悬停 `Sidebar` 时由零双倍滚动回退路径接管）、手柄右摇杆纵向滚动，以及键盘/十字键 `Up`/`Down`/`PageUp`/`PageDown` 越过末尾只读文本行的边缘滚动。
   - 仍提供只读 `GetMouseState` 接口，方便有需要的下游插件自行实现鼠标交互。
-- **纯 C11 ABI v1（`include/mhw_overlay_api.h`，`runtimeBuild = 3`）**：
+- **纯 C11 ABI v1（`include/mhw_overlay_api.h`，`abiVersion = 1`，`runtimeBuild = 3`）**：
   - 单一 C 导出 `MhwOverlay_GetApi`，基于 `structSize` 的只增不删前/后向兼容设计，标识符避开 Win32 宏冲突，无 `<windows.h>` / DirectX / ImGui 头文件依赖。
 
 ---
 
 ## 操作说明（双栏焦点状态机）
 
-| 操作 | 键盘 | 手柄（XInput） |
+| 操作 | 键盘 / 鼠标 | 手柄（XInput） |
 | :--- | :--- | :--- |
 | 打开 / 关闭统一面板 *（自动选中 `sortOrder` 最小分页）* | `F10` *（可配置）* | `LB + Back` *（可配置）* |
 | 在 `Sidebar` 预览分页 | `Up` / `Down` | 十字键 / 左摇杆 `上` / `下` |
-| 进入当前分页内容区（`Sidebar` -> `Content`） | `Right` / `Enter` / `Space` | `十字键右` / `A` |
-| 在 `Content` 中浏览控件 | 方向键 / `Tab` | 十字键 / 左摇杆 |
-| 触发 / 确认控件（`Content` 中） | `Enter` / `Space` | `A` |
+| 进入当前分页内容区（`Sidebar` -> `Content`） | `Right` / `Enter` / `Space` / 点击分页或 `Content` 区域 | `十字键右` / `A` |
+| 在 `Content` 中浏览控件 | 方向键 / `Tab` / 左键点击 | 十字键 / 左摇杆 / `A` |
+| 滚动 `Content` 内容区 | 鼠标滚轮 / 拖拽滚动条 / `Up`·`Down`·`PageUp`·`PageDown` 边缘滚动 | 右摇杆 `上` / `下`、十字键边缘滚动 |
+| 触发 / 确认控件（`Content` 中） | `Enter` / `Space` / 左键点击 | `A` |
 | 返回 `Sidebar`（`Content` 中）/ 关闭面板（`Sidebar` 中） | `Esc` | `B` |
-| 跨分页切换并直接进入 `Content` | `Ctrl + Tab` / `Ctrl + Shift + Tab` | `LB` / `RB` |
+| 跨分页切换并直接进入 `Content` | `Ctrl + Tab` / `Ctrl + Shift + Tab` / 点击 `Sidebar` 分页 | `LB` / `RB` |
 | 纯净截图模式（隐藏全部面板与可隐藏图层） | `ScrollLock` *（可配置）* | — |
 
 ---
@@ -81,7 +85,8 @@ build.bat
 :: 可通过环境变量 MHW_GAME_DIR 指定自定义游戏根目录
 build.bat --deploy
 
-:: 运行 3 种严格 C11 ABI 编译测试 + 7 组离线单元测试
+:: 运行 3 种严格 C11 ABI 编译测试 + 7 组离线单元测试（test_overlay_offline.cpp）
+:: + 6 组无头 Dear ImGui 滚动回归测试（test_overlay_scroll.cpp）
 run_tests.bat
 
 :: 生成仅包含游戏运行时文件的发布包 dist\mhw-overlay-v1.0.0-15.23.zip
@@ -89,6 +94,11 @@ python tools\package_release.py --version 1.0.0
 ```
 
 在运行 `run_tests.bat` 前设置环境变量 `MHW_TEXT_BIN` 指向解壳后的 15.23 `text_1523.bin`，可额外启用逐字节 15.23 函数序言与 Hook 冲突离线校验。
+
+`run_tests.bat` 测试覆盖：
+- **`test_overlay_abi_c.c`**（3 种 C11 模式）：无 OS 头文件、`<windows.h>` 前引入、`<windows.h>` 后引入（`/TC /std:c11 /W4 /WX`，校验 `abiVersion = 1`、`runtimeBuild = 3`、结构偏移与 Win32 宏安全）。
+- **`test_overlay_offline.cpp`**（7 组单元测试）：ABI 校验、分页与图层注册排序、键盘/手柄/外部捕获共存与 `FocusTabContent()`、热键冲突与原子消费、INI 往返持久化、RGBA8 纹理队列与步幅解包、15.23 函数序言与 Hook 零冲突校验。
+- **`test_overlay_scroll.cpp`**（6 组无头 Dear ImGui 滚动回归）：鼠标滚动条滑块拖拽（含从 `Sidebar` 焦点发起）、鼠标滚轮与隐藏光标/侧边栏回退零双倍滚动、方向键上下边缘滚动、`PageDown`/`PageUp` 边缘滚动无回弹、手柄右摇杆滚动、以及置顶只读模式滚动锁定。
 
 ---
 

@@ -5,9 +5,10 @@
 //  mhw_overlay.dll.
 //
 //  Design & Safety Invariants (#6, #12, #13):
-//   - 100% Keyboard + Gamepad navigation ONLY (ImGuiConfigFlags_NoMouse).
-//   - NEVER swallows WM_MOUSE*, NEVER touches sAppExt ForceShowCursor/CursorDirty
-//     or sMouse+0xE0 — mods implementing their own mouse UI work untouched.
+//   - Keyboard + Gamepad navigation + safe panel-scoped mouse wheel / scrollbar / click
+//     handling ONLY when interactive panel is open (ImGuiConfigFlags_NoMouseCursorChange).
+//   - NEVER swallows WM_MOUSE* when closed or Pinned Read-Only; NEVER touches
+//     sAppExt ForceShowCursor/CursorDirty or sMouse+0xE0.
 //   - NEVER calls SetPropA(hwnd, "IMGUI_CONTEXT", ...) (SPL winmm.dll safe!).
 //   - Subclasses GWLP_WNDPROC strictly once on the window thread at frame >= 2
 //     (chain order: mhw_rng -> mhw_overlay -> SPL -> Global::WndProc).
@@ -46,13 +47,24 @@ void OnPresentWndProcTick(void* hwnd, uint64_t frameIndex) noexcept;
 // Does NOT touch HWND window properties.
 void InstallImGuiPlatformHooks(ImGuiIO& io) noexcept;
 
-// Drains queued UI-thread keyboard/IME POD events AND polls XInput gamepad state into
+// Publishes the current interactive panel rectangle in backbuffer pixel space so
+// WndProc safely scopes mouse click/scrollbar-drag capture to the visible drawer.
+void UpdateInteractivePanelRect(bool active,
+                                float minX,
+                                float minY,
+                                float maxX,
+                                float maxY,
+                                uint32_t bbW,
+                                uint32_t bbH) noexcept;
+
+// Drains queued UI-thread keyboard/IME/mouse POD events AND polls XInput gamepad state into
 // ImGuiIO on RenderingThread strictly BEFORE ImGui::NewFrame().
 // Also populates `outSnap` (including optional read-only mouse client pos & button mask).
 void DrainInputEventsToImGui(ImGuiIO& io,
                              uint32_t backbufferWidth,
                              uint32_t backbufferHeight,
                              float deltaSec,
+                             bool allowPanelMouse,
                              FrameInputSnapshot& outSnap) noexcept;
 
 // Discards stale queued Win32 input events accumulated while the overlay was completely
@@ -66,6 +78,11 @@ void SyncCaptureState(bool wantCaptureKeyboard,
                       bool wantCaptureGamepad,
                       bool wantTextInput,
                       bool forceRelease = false) noexcept;
+
+// Keeps sAppExt+0x2CD9 muted after panel close while gamepad buttons are still held,
+// draining on the idle path as soon as buttons are released (or timeout expires).
+bool HasPendingPadSwallow() noexcept;
+void TickPendingPadSwallow() noexcept;
 
 // Called from Hook_SKeyboardMove on main thread.
 // Clears sKb+0x138 (0x8C0 B) when capturing keyboard and !IsGameTextInputActive(),

@@ -1,7 +1,9 @@
 #include "overlay_hub.h"
 #include "overlay_state.h"
+#include "overlay_wndproc.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -21,6 +23,9 @@ struct HubRuntimeUi {
     float               manualHdrNitsCache = 240.0f;
     float               manualUiScaleCache = 1.0f;
     MhwOverlayTabHandle lastRenderedTab    = MHW_OVERLAY_INVALID_HANDLE;
+    ImRect              lastSidebarRect{};
+    ImRect              lastContentRect{};
+    bool                hasPaneRects       = false;
 };
 
 HubRuntimeUi& GetHubUi() {
@@ -306,6 +311,7 @@ void ApplyOverlayHubStyle() {
     style.GrabRounding      = 4.0f;
     style.PopupRounding     = 4.0f;
     style.ScrollbarRounding = 4.0f;
+    style.ScrollbarSize     = 14.0f;
     style.WindowBorderSize  = 1.0f;
     style.ChildBorderSize   = 1.0f;
     style.WindowPadding     = ImVec2(12.0f, 10.0f);
@@ -329,11 +335,15 @@ void ApplyOverlayHubStyle() {
     c[ImGuiCol_Header]          = ImVec4(0.20f, 0.28f, 0.38f, 0.90f);
     c[ImGuiCol_HeaderHovered]   = ImVec4(0.26f, 0.36f, 0.48f, 0.95f);
     c[ImGuiCol_HeaderActive]    = ImVec4(0.30f, 0.42f, 0.56f, 1.00f);
-    c[ImGuiCol_CheckMark]       = ImVec4(1.00f, 0.78f, 0.28f, 1.00f);
-    c[ImGuiCol_SliderGrab]      = ImVec4(0.92f, 0.70f, 0.24f, 1.00f);
-    c[ImGuiCol_SliderGrabActive]= ImVec4(1.00f, 0.84f, 0.40f, 1.00f);
+    c[ImGuiCol_CheckMark]        = ImVec4(1.00f, 0.78f, 0.28f, 1.00f);
+    c[ImGuiCol_SliderGrab]       = ImVec4(0.92f, 0.70f, 0.24f, 1.00f);
+    c[ImGuiCol_SliderGrabActive] = ImVec4(1.00f, 0.84f, 0.40f, 1.00f);
+    c[ImGuiCol_ScrollbarBg]      = ImVec4(0.06f, 0.07f, 0.10f, 0.65f);
+    c[ImGuiCol_ScrollbarGrab]    = ImVec4(0.32f, 0.40f, 0.54f, 0.90f);
+    c[ImGuiCol_ScrollbarGrabHovered] = ImVec4(0.45f, 0.56f, 0.74f, 0.96f);
+    c[ImGuiCol_ScrollbarGrabActive]  = ImVec4(1.00f, 0.78f, 0.22f, 1.00f);
     // High-visibility golden focus outline for keyboard & gamepad navigation!
-    c[ImGuiCol_NavCursor]       = ImVec4(1.00f, 0.78f, 0.22f, 1.00f);
+    c[ImGuiCol_NavCursor]        = ImVec4(1.00f, 0.78f, 0.22f, 1.00f);
 }
 
 void RenderOverlayHub(const MhwOverlayApi* rootApi) {
@@ -341,6 +351,8 @@ void RenderOverlayHub(const MhwOverlayApi* rootApi) {
     HubRuntimeUi& ui    = GetHubUi();
 
     if (state.IsCleanScreenshotMode()) {
+        ui.hasPaneRects = false;
+        UpdateInteractivePanelRect(false, 0.0f, 0.0f, 0.0f, 0.0f, 0U, 0U);
         if (ui.wasOpenLastFrame) {
             ImGui::SetWindowFocus(nullptr);
             ui.wasOpenLastFrame = false;
@@ -353,6 +365,8 @@ void RenderOverlayHub(const MhwOverlayApi* rootApi) {
     const bool    pinned = cfg.panelPinned;
 
     if (!open && !pinned) {
+        ui.hasPaneRects = false;
+        UpdateInteractivePanelRect(false, 0.0f, 0.0f, 0.0f, 0.0f, 0U, 0U);
         if (ui.wasOpenLastFrame) {
             ImGui::SetWindowFocus(nullptr);
             ui.wasOpenLastFrame = false;
@@ -392,6 +406,8 @@ void RenderOverlayHub(const MhwOverlayApi* rootApi) {
             ImGui::SetWindowFocus(nullptr);
             ui.wasOpenLastFrame = false;
             if (!pinned) {
+                ui.hasPaneRects = false;
+                UpdateInteractivePanelRect(false, 0.0f, 0.0f, 0.0f, 0.0f, 0U, 0U);
                 return;
             }
         }
@@ -469,6 +485,26 @@ void RenderOverlayHub(const MhwOverlayApi* rootApi) {
             ImGuiWindowFlags_NoNav |
             ImGuiWindowFlags_NoFocusOnAppearing |
             ImGuiWindowFlags_NoBringToFrontOnFocus;
+        ui.hasPaneRects = false;
+        UpdateInteractivePanelRect(false, 0.0f, 0.0f, 0.0f, 0.0f, 0U, 0U);
+    } else {
+        float rMinX = posX;
+        float rMinY = posY;
+        float rMaxX = posX + panelW;
+        float rMaxY = posY + panelH;
+        if (GImGui) {
+            for (int i = 0; i < GImGui->OpenPopupStack.Size; ++i) {
+                ImGuiWindow* popWin = GImGui->OpenPopupStack[i].Window;
+                if (popWin && popWin->Active) {
+                    const ImRect pr = popWin->Rect();
+                    rMinX = std::min(rMinX, pr.Min.x);
+                    rMinY = std::min(rMinY, pr.Min.y);
+                    rMaxX = std::max(rMaxX, pr.Max.x);
+                    rMaxY = std::max(rMaxY, pr.Max.y);
+                }
+            }
+        }
+        UpdateInteractivePanelRect(true, rMinX, rMinY, rMaxX, rMaxY, disp.width, disp.height);
     }
 
     const ImVec4 kGoldBorder   = ImVec4(1.00f, 0.78f, 0.22f, 1.00f);
@@ -512,6 +548,17 @@ void RenderOverlayHub(const MhwOverlayApi* rootApi) {
     const float tabBtnH  = ImGui::GetFrameHeight() * 1.35f;
     const float availH   = ImGui::GetContentRegionAvail().y;
 
+    if (!pinnedReadOnly &&
+        ui.hasPaneRects &&
+        ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+        ui.lastContentRect.Contains(ImGui::GetIO().MousePos) &&
+        focusPane == FocusPane::Sidebar) {
+        state.SetFocusPane(FocusPane::Content, /*requestImGuiFocus=*/false);
+        focusPane           = FocusPane::Content;
+        requestFocusSidebar = false;
+        requestFocusContent = false;
+    }
+
     // Two flat sibling normal child panes (NO NavFlattened, NO nested child overdraw!).
     const ImGuiChildFlags  paneChildFlags = ImGuiChildFlags_Borders;
     const ImGuiWindowFlags childWinFlags  = pinnedReadOnly
@@ -526,6 +573,7 @@ void RenderOverlayHub(const MhwOverlayApi* rootApi) {
     if (ImGui::BeginChild("##ovl_sidebar", ImVec2(sidebarW, availH), paneChildFlags, childWinFlags)) {
         ImGui::PushStyleColor(ImGuiCol_Border, kSlateBorder);
         ImGuiWindow* sidebarWin = ImGui::GetCurrentWindow();
+        ui.lastSidebarRect = sidebarWin->Rect();
 
         if (!pinnedReadOnly && focusPane == FocusPane::Sidebar) {
             if (requestFocusSidebar) {
@@ -533,7 +581,9 @@ void RenderOverlayHub(const MhwOverlayApi* rootApi) {
                 ImGui::NavMoveRequestCancel();
                 ImGui::SetNavCursorVisible(true);
             } else if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows) &&
-                       !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
+                       !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup) &&
+                       !ImGui::IsAnyItemActive() &&
+                       !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
                 ImGui::FocusWindow(sidebarWin);
                 ImGui::SetNavCursorVisible(true);
                 requestFocusSidebar = true;
@@ -628,6 +678,8 @@ void RenderOverlayHub(const MhwOverlayApi* rootApi) {
     if (ImGui::BeginChild("##ovl_tab_body", ImVec2(0.0f, availH), paneChildFlags, childWinFlags)) {
         ImGui::PushStyleColor(ImGuiCol_Border, kSlateBorder);
         ImGuiWindow* contentWin = ImGui::GetCurrentWindow();
+        ui.lastContentRect = contentWin->Rect();
+        ui.hasPaneRects    = true;
 
         if (activeTab != ui.lastRenderedTab) {
             ImGui::SetScrollY(0.0f);
@@ -640,7 +692,9 @@ void RenderOverlayHub(const MhwOverlayApi* rootApi) {
                 ImGui::NavInitWindow(contentWin, true);
                 ImGui::SetNavCursorVisible(true);
             } else if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows) &&
-                       !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup)) {
+                       !ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup) &&
+                       !ImGui::IsAnyItemActive() &&
+                       !ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
                 ImGui::FocusWindow(contentWin);
                 ImGui::NavInitWindow(contentWin, false);
                 ImGui::SetNavCursorVisible(true);
@@ -671,10 +725,10 @@ void RenderOverlayHub(const MhwOverlayApi* rootApi) {
                 ImGui::TextColored(ImVec4(0.62f, 0.80f, 0.95f, 0.95f), "[PINNED]");
             }
             if (focusPane == FocusPane::Sidebar) {
-                ImGui::TextDisabled("[Up/Down: Tab] [Right/Enter/A: Enter Tab] [Esc/%s: Close]",
+                ImGui::TextDisabled("[Up/Down: Tab] [Right/Enter/A: Enter Tab] [Wheel/RStick: Scroll] [Esc/%s: Close]",
                                     keyText.c_str());
             } else {
-                ImGui::TextDisabled("[Arrows/D-Pad: Nav] [LB/RB: Tab] [Esc/B: Sidebar] [%s: Close]",
+                ImGui::TextDisabled("[Arrows/D-Pad: Nav] [Wheel/RStick: Scroll] [Esc/B: Sidebar] [%s: Close]",
                                     keyText.c_str());
             }
         }
@@ -690,6 +744,71 @@ void RenderOverlayHub(const MhwOverlayApi* rootApi) {
             activeTabPtr->onDrawTab(&tabCtx, activeTabPtr->userData);
         } else {
             DrawBuiltinOverlayTab(state, disp, ui);
+        }
+
+        if (!pinnedReadOnly && contentWin->ScrollMax.y > 0.0f) {
+            const FrameInputSnapshot inputSnap = state.GetFrameInput();
+            const bool anyPopupOpen = ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopup);
+
+            // 1. Mouse wheel fallback when ImGui didn't wheel-scroll any window this frame
+            //    (e.g. cursor hidden or hovered over ##ovl_sidebar). Zero double-scroll!
+            if (inputSnap.mouseWheelY != 0.0f &&
+                !anyPopupOpen &&
+                GImGui &&
+                GImGui->WheelingWindowScrolledFrame != GImGui->FrameCount) {
+                const float maxStep = contentWin->InnerRect.GetHeight() * 0.67f;
+                const float step    = std::trunc(std::min(5.0f * contentWin->FontRefSize, maxStep));
+                ImGui::SetScrollY(contentWin, std::clamp(contentWin->Scroll.y - inputSnap.mouseWheelY * step,
+                                                         0.0f, contentWin->ScrollMax.y));
+            }
+
+            // 2. Gamepad Right Stick vertical scrolling (works from both Sidebar and Content panes).
+            if (!ImGui::IsAnyItemActive() &&
+                !anyPopupOpen &&
+                inputSnap.gamepad.connected &&
+                std::fabs(inputSnap.gamepad.rightStickY) > 0.05f) {
+                const float dt    = (disp.deltaSec > 0.0f && disp.deltaSec < 0.25f) ? disp.deltaSec : (1.0f / 60.0f);
+                const float speed = std::max(140.0f, contentWin->FontRefSize * 28.0f);
+                ImGui::SetScrollY(contentWin, std::clamp(contentWin->Scroll.y - inputSnap.gamepad.rightStickY * speed * dt,
+                                                         0.0f, contentWin->ScrollMax.y));
+            }
+
+            // 3. Keyboard / D-Pad edge-scroll past trailing/leading non-focusable content.
+            if (GImGui) {
+                ImGuiContext& g = *GImGui;
+                if (g.NavWindow == contentWin && g.NavMoveSubmitted && g.ActiveId == 0 && !anyPopupOpen) {
+                    const bool isEdgeDirMove =
+                        ((g.NavMoveFlags & (ImGuiNavMoveFlags_IsPageMove | ImGuiNavMoveFlags_IsTabbing)) == 0) &&
+                        g.NavMoveResultLocal.ID == 0 &&
+                        g.NavMoveResultOther.ID == 0;
+                    if (isEdgeDirMove) {
+                        const float edgeStep = std::max(contentWin->FontRefSize * 3.5f,
+                                                        contentWin->InnerRect.GetHeight() * 0.14f);
+                        if (g.NavMoveDir == ImGuiDir_Down && contentWin->Scroll.y < contentWin->ScrollMax.y) {
+                            ImGui::SetScrollY(contentWin, std::min(contentWin->ScrollMax.y, contentWin->Scroll.y + edgeStep));
+                        } else if (g.NavMoveDir == ImGuiDir_Up && contentWin->Scroll.y > 0.0f) {
+                            ImGui::SetScrollY(contentWin, std::max(0.0f, contentWin->Scroll.y - edgeStep));
+                        }
+                    } else if ((g.NavMoveFlags & ImGuiNavMoveFlags_IsPageMove) != 0 &&
+                               (g.NavMoveResultLocal.ID == 0 || g.NavMoveResultLocal.ID == g.NavId) &&
+                               (g.NavMoveResultLocalVisible.ID == 0 || g.NavMoveResultLocalVisible.ID == g.NavId) &&
+                               g.NavMoveResultOther.ID == 0) {
+                        const float pageStep = std::max(contentWin->FontRefSize * 6.0f,
+                                                        contentWin->InnerRect.GetHeight() * 0.80f);
+                        if (g.NavMoveClipDir == ImGuiDir_Down) {
+                            ImGui::NavMoveRequestCancel();
+                            if (contentWin->Scroll.y < contentWin->ScrollMax.y) {
+                                ImGui::SetScrollY(contentWin, std::min(contentWin->ScrollMax.y, contentWin->Scroll.y + pageStep));
+                            }
+                        } else if (g.NavMoveClipDir == ImGuiDir_Up) {
+                            ImGui::NavMoveRequestCancel();
+                            if (contentWin->Scroll.y > 0.0f) {
+                                ImGui::SetScrollY(contentWin, std::max(0.0f, contentWin->Scroll.y - pageStep));
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         ImGui::PopStyleColor();

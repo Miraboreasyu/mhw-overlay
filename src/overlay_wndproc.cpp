@@ -13,7 +13,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cfloat>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <vector>
@@ -155,6 +157,9 @@ std::atomic<bool>            g_wantCaptureGamepad{false};
 std::atomic<bool>            g_wantTextInput{false};
 std::atomic<bool>            g_focused{true};
 std::atomic<uint8_t>         g_swallowVkMask{0U};
+std::atomic<uint32_t>        g_swallowPadMask{0U};
+std::atomic<uint64_t>        g_swallowPadArmedMs{0ULL};
+constexpr uint64_t           kPadSwallowTimeoutMs = 2000ULL;
 std::atomic<uint32_t>        g_hotkeyConsumedDownMask[8]{};
 std::atomic<uint32_t>        g_hotkeySwallowKbMask[8]{};
 bool                         g_swallowNextSysChar = false; // UI-thread only
@@ -174,11 +179,23 @@ std::atomic<bool>            g_imeSyncPosted{false};
 bool                         g_weAttachedIme    = false;
 bool                         g_inImeSync        = false;
 
-// ---- UI Thread -> RenderingThread Keyboard-Only POD Event Queue ----
+// ---- UI Thread -> RenderingThread POD Event Queue ----
 std::mutex                   g_queueMx;
 std::vector<InputEvent>      g_eventQueue;
 uint8_t                      g_prevKeyDown[256]{};
 uint32_t                     g_prevPadButtons   = 0U;
+
+// ---- Panel-Scoped Mouse Rect & Capture Guards ----
+std::mutex                   g_panelRectMx;
+bool                         g_panelRectActive    = false;
+float                        g_panelMinX          = 0.0f;
+float                        g_panelMinY          = 0.0f;
+float                        g_panelMaxX          = 0.0f;
+float                        g_panelMaxY          = 0.0f;
+uint32_t                     g_panelBbW           = 0U;
+uint32_t                     g_panelBbH           = 0U;
+bool                         g_lmbCapturedInPanel = false; // UI-thread only
+bool                         g_imguiLmbDown       = false; // RenderingThread only
 
 // ---- Cycle/Reentrancy Guard (matches mhw_rng pattern) ----
 struct WndProcNest {
@@ -490,6 +507,61 @@ float NormalizeTrigger(BYTE raw) noexcept {
     return std::clamp((v - kTriggerThreshold) / (255.0f - kTriggerThreshold), 0.0f, 1.0f);
 }
 
+uint32_t MapXInputButtons(WORD w) noexcept {
+    uint32_t mask = kMhwOvlPadNone;
+    if (w & kXiDpadUp)        mask |= kMhwOvlPadDpadUp;
+    if (w & kXiDpadDown)      mask |= kMhwOvlPadDpadDown;
+    if (w & kXiDpadLeft)      mask |= kMhwOvlPadDpadLeft;
+    if (w & kXiDpadRight)     mask |= kMhwOvlPadDpadRight;
+    if (w & kXiStart)         mask |= kMhwOvlPadStart;
+    if (w & kXiBack)          mask |= kMhwOvlPadBack;
+    if (w & kXiLeftThumb)     mask |= kMhwOvlPadL3;
+    if (w & kXiRightThumb)    mask |= kMhwOvlPadR3;
+    if (w & kXiLeftShoulder)  mask |= kMhwOvlPadLB;
+    if (w & kXiRightShoulder) mask |= kMhwOvlPadRB;
+    if (w & kXiA)             mask |= kMhwOvlPadA;
+    if (w & kXiB)             mask |= kMhwOvlPadB;
+    if (w & kXiX)             mask |= kMhwOvlPadX;
+    if (w & kXiY)             mask |= kMhwOvlPadY;
+    return mask;
+}
+
+uint32_t QueryLiveXInputButtonsMask() noexcept {
+    g_xinput.ensureLoaded();
+    if (!g_xinput.getState) return 0U;
+    XInputStatePod xs{};
+    if (g_xinput.getState(0U, &xs) != ERROR_SUCCESS) return 0U;
+    return MapXInputButtons(xs.Gamepad.wButtons);
+}
+
+// Keeps sAppExt+0x2CD9 muted until every gamepad button that was still physically held
+// when gamepad capture ended is released, preventing B/LB+Back release leaks into MHW.
+bool UpdatePadSwallow(bool forceClear) noexcept {
+    if (forceClear) {
+        g_swallowPadMask.store(0U, std::memory_order_release);
+        g_swallowPadArmedMs.store(0ULL, std::memory_order_release);
+        return false;
+    }
+    uint32_t mask = g_swallowPadMask.load(std::memory_order_acquire);
+    if (mask == 0U) return false;
+
+    const uint64_t armedMs = g_swallowPadArmedMs.load(std::memory_order_relaxed);
+    const uint64_t nowMs   = GetTickCount64();
+    if (armedMs != 0ULL && (nowMs - armedMs) >= kPadSwallowTimeoutMs) {
+        g_swallowPadMask.store(0U, std::memory_order_release);
+        g_swallowPadArmedMs.store(0ULL, std::memory_order_release);
+        return false;
+    }
+
+    mask &= QueryLiveXInputButtonsMask();
+    g_swallowPadMask.store(mask, std::memory_order_release);
+    if (mask == 0U) {
+        g_swallowPadArmedMs.store(0ULL, std::memory_order_release);
+        return false;
+    }
+    return true;
+}
+
 void PollXInputToImGui(ImGuiIO& io, GamepadState& outPad) noexcept {
     outPad = GamepadState{};
     g_xinput.ensureLoaded();
@@ -533,21 +605,7 @@ void PollXInputToImGui(ImGuiIO& io, GamepadState& outPad) noexcept {
     const XInputGamepadPod& gp = xs.Gamepad;
     const WORD w = gp.wButtons;
 
-    uint32_t mask = kMhwOvlPadNone;
-    if (w & kXiDpadUp)        mask |= kMhwOvlPadDpadUp;
-    if (w & kXiDpadDown)      mask |= kMhwOvlPadDpadDown;
-    if (w & kXiDpadLeft)      mask |= kMhwOvlPadDpadLeft;
-    if (w & kXiDpadRight)     mask |= kMhwOvlPadDpadRight;
-    if (w & kXiStart)         mask |= kMhwOvlPadStart;
-    if (w & kXiBack)          mask |= kMhwOvlPadBack;
-    if (w & kXiLeftThumb)     mask |= kMhwOvlPadL3;
-    if (w & kXiRightThumb)    mask |= kMhwOvlPadR3;
-    if (w & kXiLeftShoulder)  mask |= kMhwOvlPadLB;
-    if (w & kXiRightShoulder) mask |= kMhwOvlPadRB;
-    if (w & kXiA)             mask |= kMhwOvlPadA;
-    if (w & kXiB)             mask |= kMhwOvlPadB;
-    if (w & kXiX)             mask |= kMhwOvlPadX;
-    if (w & kXiY)             mask |= kMhwOvlPadY;
+    const uint32_t mask = MapXInputButtons(w);
 
     outPad.connected      = true;
     outPad.buttons        = mask;
@@ -622,6 +680,88 @@ void PushEvent(const InputEvent& ev) noexcept {
     std::lock_guard<std::mutex> lk(g_queueMx);
     if (g_eventQueue.size() >= 1024U) return;
     g_eventQueue.push_back(ev);
+}
+
+inline int ExtractSignedLoword(LPARAM lParam) noexcept {
+    return static_cast<int>(static_cast<short>(LOWORD(lParam)));
+}
+
+inline int ExtractSignedHiword(LPARAM lParam) noexcept {
+    return static_cast<int>(static_cast<short>(HIWORD(lParam)));
+}
+
+bool IsCursorVisibleWin32() noexcept {
+    CURSORINFO ci{};
+    ci.cbSize = sizeof(ci);
+    return ::GetCursorInfo(&ci) && ((ci.flags & CURSOR_SHOWING) != 0U);
+}
+
+bool IsMousePointerActiveForPanel(HWND hwnd, int cx, int cy, bool dragging) noexcept {
+    if (dragging || IsCursorVisibleWin32()) {
+        return true;
+    }
+    if (!hwnd) {
+        return false;
+    }
+    RECT cr{};
+    if (::GetClientRect(hwnd, &cr)) {
+        const int cw = cr.right - cr.left;
+        const int ch = cr.bottom - cr.top;
+        if (cw > 0 && ch > 0 && std::abs(cx - (cw / 2)) <= 2 && std::abs(cy - (ch / 2)) <= 2) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void ClientToBackbuffer(HWND hwnd,
+                        float cx,
+                        float cy,
+                        uint32_t bbW,
+                        uint32_t bbH,
+                        float& outBx,
+                        float& outBy) noexcept {
+    outBx = cx;
+    outBy = cy;
+    if (!hwnd || bbW == 0U || bbH == 0U) {
+        return;
+    }
+    RECT cr{};
+    if (::GetClientRect(hwnd, &cr)) {
+        const int cw = cr.right - cr.left;
+        const int ch = cr.bottom - cr.top;
+        if (cw > 0 && ch > 0) {
+            outBx = cx * (static_cast<float>(bbW) / static_cast<float>(cw));
+            outBy = cy * (static_cast<float>(bbH) / static_cast<float>(ch));
+        }
+    }
+}
+
+bool PointInPanelClient(HWND hwnd, int cx, int cy) noexcept {
+    bool     active = false;
+    float    minX   = 0.0f;
+    float    minY   = 0.0f;
+    float    maxX   = 0.0f;
+    float    maxY   = 0.0f;
+    uint32_t bbW    = 0U;
+    uint32_t bbH    = 0U;
+    {
+        std::lock_guard<std::mutex> lk(g_panelRectMx);
+        active = g_panelRectActive;
+        minX   = g_panelMinX;
+        minY   = g_panelMinY;
+        maxX   = g_panelMaxX;
+        maxY   = g_panelMaxY;
+        bbW    = g_panelBbW;
+        bbH    = g_panelBbH;
+    }
+    if (!active) {
+        return false;
+    }
+    float bx = 0.0f;
+    float by = 0.0f;
+    ClientToBackbuffer(hwnd, static_cast<float>(cx), static_cast<float>(cy), bbW, bbH, bx, by);
+    return bx >= minX && bx <= maxX && by >= minY && by <= maxY;
 }
 
 // ---- IME Synchronization (strictly on window thread) ----
@@ -789,6 +929,8 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     const int nest = CountMsgNest(hwnd, msg, wParam, lParam);
 
     if (msg == WM_NCDESTROY) {
+        g_lmbCapturedInPanel = false;
+        UpdateInteractivePanelRect(false, 0.0f, 0.0f, 0.0f, 0.0f, 0U, 0U);
         SyncImeOnWindowThread(hwnd, /*forceDetach=*/true);
         SyncCaptureState(false, false, false, /*forceRelease=*/true);
         if (g_subclassed.load(std::memory_order_acquire) && orig &&
@@ -819,6 +961,16 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             g_hotkeyConsumedDownMask[i].store(0U, std::memory_order_release);
         }
         g_swallowNextSysChar = false;
+        if (g_lmbCapturedInPanel) {
+            g_lmbCapturedInPanel = false;
+            InputEvent upEv{};
+            upEv.type        = InputEventType::MouseButton;
+            upEv.down        = 0U;
+            upEv.mouseButton = 0U;
+            upEv.mouseX      = -FLT_MAX;
+            upEv.mouseY      = -FLT_MAX;
+            PushEvent(upEv);
+        }
         InputEvent ev{};
         ev.type = InputEventType::Focus;
         ev.down = 0U;
@@ -845,8 +997,18 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     const bool capKb      = g_wantCaptureKeyboard.load(std::memory_order_acquire) && !gameTyping;
     const bool wantText   = g_wantTextInput.load(std::memory_order_acquire) && !gameTyping;
 
-    // NOTE: All WM_MOUSE* messages pass straight through untouched so mods with
-    // custom mouse support (or MHW camera/UI) never experience interference.
+    if ((!capKb || gameTyping) && g_lmbCapturedInPanel) {
+        g_lmbCapturedInPanel = false;
+        InputEvent upEv{};
+        upEv.type        = InputEventType::MouseButton;
+        upEv.down        = 0U;
+        upEv.mouseButton = 0U;
+        upEv.mouseX      = -FLT_MAX;
+        upEv.mouseY      = -FLT_MAX;
+        PushEvent(upEv);
+    }
+
+    // Panel-scoped mouse wheel / click / scrollbar-drag handling (active ONLY when capKb && !gameTyping).
     switch (msg) {
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
@@ -968,6 +1130,99 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             }
             break;
         }
+        case WM_MOUSEWHEEL:
+        case WM_MOUSEHWHEEL: {
+            if (!capKb || gameTyping) {
+                break;
+            }
+            const float delta = static_cast<float>(static_cast<short>(HIWORD(wParam))) / static_cast<float>(WHEEL_DELTA);
+            POINT pt{ ExtractSignedLoword(lParam), ExtractSignedHiword(lParam) };
+            ::ScreenToClient(hwnd, &pt);
+            InputEvent ev{};
+            ev.type   = InputEventType::MouseWheel;
+            ev.mouseX = static_cast<float>(pt.x);
+            ev.mouseY = static_cast<float>(pt.y);
+            ev.wheelX = (msg == WM_MOUSEHWHEEL) ? -delta : 0.0f;
+            ev.wheelY = (msg == WM_MOUSEWHEEL) ? delta : 0.0f;
+            PushEvent(ev);
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            const int cx = ExtractSignedLoword(lParam);
+            const int cy = ExtractSignedHiword(lParam);
+            if (capKb && !gameTyping && IsMousePointerActiveForPanel(hwnd, cx, cy, g_lmbCapturedInPanel)) {
+                InputEvent ev{};
+                ev.type   = InputEventType::MousePos;
+                ev.mouseX = static_cast<float>(cx);
+                ev.mouseY = static_cast<float>(cy);
+                PushEvent(ev);
+            }
+            if (g_lmbCapturedInPanel) {
+                return 0;
+            }
+            break;
+        }
+        case WM_LBUTTONDOWN:
+        case WM_LBUTTONDBLCLK: {
+            const int cx = ExtractSignedLoword(lParam);
+            const int cy = ExtractSignedHiword(lParam);
+            if (capKb && !gameTyping &&
+                IsMousePointerActiveForPanel(hwnd, cx, cy, false) &&
+                PointInPanelClient(hwnd, cx, cy)) {
+                g_lmbCapturedInPanel = true;
+                InputEvent posEv{};
+                posEv.type   = InputEventType::MousePos;
+                posEv.mouseX = static_cast<float>(cx);
+                posEv.mouseY = static_cast<float>(cy);
+                PushEvent(posEv);
+
+                InputEvent btnEv{};
+                btnEv.type        = InputEventType::MouseButton;
+                btnEv.down        = 1U;
+                btnEv.mouseButton = 0U;
+                btnEv.mouseX      = static_cast<float>(cx);
+                btnEv.mouseY      = static_cast<float>(cy);
+                PushEvent(btnEv);
+                return 0;
+            }
+            break;
+        }
+        case WM_LBUTTONUP: {
+            if (g_lmbCapturedInPanel) {
+                g_lmbCapturedInPanel = false;
+                const int cx = ExtractSignedLoword(lParam);
+                const int cy = ExtractSignedHiword(lParam);
+                InputEvent posEv{};
+                posEv.type   = InputEventType::MousePos;
+                posEv.mouseX = static_cast<float>(cx);
+                posEv.mouseY = static_cast<float>(cy);
+                PushEvent(posEv);
+
+                InputEvent btnEv{};
+                btnEv.type        = InputEventType::MouseButton;
+                btnEv.down        = 0U;
+                btnEv.mouseButton = 0U;
+                btnEv.mouseX      = static_cast<float>(cx);
+                btnEv.mouseY      = static_cast<float>(cy);
+                PushEvent(btnEv);
+                return 0;
+            }
+            break;
+        }
+        case WM_CANCELMODE:
+        case WM_CAPTURECHANGED: {
+            if (g_lmbCapturedInPanel) {
+                g_lmbCapturedInPanel = false;
+                InputEvent btnEv{};
+                btnEv.type        = InputEventType::MouseButton;
+                btnEv.down        = 0U;
+                btnEv.mouseButton = 0U;
+                btnEv.mouseX      = -FLT_MAX;
+                btnEv.mouseY      = -FLT_MAX;
+                PushEvent(btnEv);
+            }
+            break;
+        }
         default:
             break;
     }
@@ -1040,8 +1295,11 @@ void InitWndProc(std::uintptr_t exeBase,
         g_hotkeySwallowKbMask[i].store(0U, std::memory_order_release);
     }
     g_swallowNextSysChar = false;
-    g_prevPadButtons = 0U;
+    g_lmbCapturedInPanel = false;
+    g_imguiLmbDown       = false;
+    g_prevPadButtons     = 0U;
     std::memset(g_prevKeyDown, 0, sizeof(g_prevKeyDown));
+    UpdateInteractivePanelRect(false, 0.0f, 0.0f, 0.0f, 0.0f, 0U, 0U);
     {
         std::lock_guard<std::mutex> lk(g_queueMx);
         g_eventQueue.clear();
@@ -1052,6 +1310,9 @@ void InitWndProc(std::uintptr_t exeBase,
 void ShutdownWndProc() noexcept {
     g_detaching.store(true, std::memory_order_release);
     SyncCaptureState(false, false, false, /*forceRelease=*/true);
+    UpdateInteractivePanelRect(false, 0.0f, 0.0f, 0.0f, 0.0f, 0U, 0U);
+    g_lmbCapturedInPanel = false;
+    g_imguiLmbDown       = false;
 
     HHOOK hookToRemove = nullptr;
     {
@@ -1124,10 +1385,28 @@ void OnPresentWndProcTick(void* hwndVoid, uint64_t frameIndex) noexcept {
     }
 }
 
+void UpdateInteractivePanelRect(bool active,
+                                float minX,
+                                float minY,
+                                float maxX,
+                                float maxY,
+                                uint32_t bbW,
+                                uint32_t bbH) noexcept {
+    std::lock_guard<std::mutex> lk(g_panelRectMx);
+    g_panelRectActive = active;
+    g_panelMinX       = minX;
+    g_panelMinY       = minY;
+    g_panelMaxX       = maxX;
+    g_panelMaxY       = maxY;
+    g_panelBbW        = bbW;
+    g_panelBbH        = bbH;
+}
+
 void InstallImGuiPlatformHooks(ImGuiIO& io) noexcept {
     // IMPORTANT: Never call SetPropA(hwnd, "IMGUI_CONTEXT", ...) — collides with SPL winmm.dll!
     io.BackendPlatformName = "mhw_overlay_kb_pad";
     io.ConfigFlags |= ImGuiConfigFlags_NoMouse |
+                      ImGuiConfigFlags_NoMouseCursorChange |
                       ImGuiConfigFlags_NavEnableKeyboard |
                       ImGuiConfigFlags_NavEnableGamepad;
     io.ConfigFlags &= ~ImGuiConfigFlags_ViewportsEnable;
@@ -1141,6 +1420,7 @@ void DrainInputEventsToImGui(ImGuiIO& io,
                              uint32_t backbufferWidth,
                              uint32_t backbufferHeight,
                              float deltaSec,
+                             bool allowPanelMouse,
                              FrameInputSnapshot& outSnap) noexcept {
     g_lastBbW.store(backbufferWidth, std::memory_order_relaxed);
     g_lastBbH.store(backbufferHeight, std::memory_order_relaxed);
@@ -1150,6 +1430,7 @@ void DrainInputEventsToImGui(ImGuiIO& io,
         static_cast<float>(backbufferHeight > 0U ? backbufferHeight : 1U));
     io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
     io.DeltaTime = (deltaSec > 0.0001f && deltaSec < 1.0f) ? deltaSec : (1.0f / 60.0f);
+    io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
 
     std::vector<InputEvent> local;
     {
@@ -1160,6 +1441,42 @@ void DrainInputEventsToImGui(ImGuiIO& io,
     outSnap = FrameInputSnapshot{};
     std::memcpy(outSnap.keyDown, g_prevKeyDown, sizeof(outSnap.keyDown));
     outSnap.gameTextInputActive = IsGameTextInputActiveSEH(g_exeBase);
+
+    HWND hwnd = g_gameHwnd.load(std::memory_order_acquire);
+    QueryReadOnlyMouseSnapshot(hwnd,
+                               outSnap.mouseClientX,
+                               outSnap.mouseClientY,
+                               outSnap.mouseButtonsMask);
+
+    const bool mouseEnabled = allowPanelMouse && g_focused.load(std::memory_order_acquire);
+    bool pointerActive = false;
+    if (mouseEnabled) {
+        io.ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
+        pointerActive = IsMousePointerActiveForPanel(
+            hwnd,
+            static_cast<int>(outSnap.mouseClientX),
+            static_cast<int>(outSnap.mouseClientY),
+            g_imguiLmbDown);
+        outSnap.mousePointerActive = pointerActive;
+        if (pointerActive) {
+            float bx = 0.0f;
+            float by = 0.0f;
+            ClientToBackbuffer(hwnd, outSnap.mouseClientX, outSnap.mouseClientY,
+                               backbufferWidth, backbufferHeight, bx, by);
+            io.AddMousePosEvent(bx, by);
+        } else {
+            io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+        }
+    } else {
+        io.ConfigFlags |= ImGuiConfigFlags_NoMouse;
+        if (g_imguiLmbDown) {
+            io.AddMouseButtonEvent(0, false);
+            g_imguiLmbDown = false;
+        }
+        io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+    }
+
+    bool sawLmbDownThisFrame = false;
 
     for (const InputEvent& ev : local) {
         switch (ev.type) {
@@ -1194,10 +1511,68 @@ void DrainInputEventsToImGui(ImGuiIO& io,
                 io.AddFocusEvent(gained);
                 if (!gained) {
                     std::memset(outSnap.keyDown, 0, sizeof(outSnap.keyDown));
+                    if (g_imguiLmbDown) {
+                        io.AddMouseButtonEvent(0, false);
+                        g_imguiLmbDown = false;
+                    }
+                    io.AddMousePosEvent(-FLT_MAX, -FLT_MAX);
+                }
+                break;
+            }
+            case InputEventType::MousePos: {
+                if (mouseEnabled && (pointerActive || g_imguiLmbDown) && ev.mouseX > -1e30f) {
+                    float bx = 0.0f;
+                    float by = 0.0f;
+                    ClientToBackbuffer(hwnd, ev.mouseX, ev.mouseY,
+                                       backbufferWidth, backbufferHeight, bx, by);
+                    io.AddMousePosEvent(bx, by);
+                }
+                break;
+            }
+            case InputEventType::MouseButton: {
+                if (mouseEnabled && ev.mouseButton == 0U) {
+                    const bool isDown = (ev.down != 0U);
+                    if (isDown) {
+                        if (ev.mouseX > -1e30f) {
+                            float bx = 0.0f;
+                            float by = 0.0f;
+                            ClientToBackbuffer(hwnd, ev.mouseX, ev.mouseY,
+                                               backbufferWidth, backbufferHeight, bx, by);
+                            io.AddMousePosEvent(bx, by);
+                        }
+                        io.AddMouseButtonEvent(0, true);
+                        g_imguiLmbDown = true;
+                        sawLmbDownThisFrame = true;
+                    } else if (g_imguiLmbDown) {
+                        if (ev.mouseX > -1e30f) {
+                            float bx = 0.0f;
+                            float by = 0.0f;
+                            ClientToBackbuffer(hwnd, ev.mouseX, ev.mouseY,
+                                               backbufferWidth, backbufferHeight, bx, by);
+                            io.AddMousePosEvent(bx, by);
+                        }
+                        io.AddMouseButtonEvent(0, false);
+                        g_imguiLmbDown = false;
+                    }
+                }
+                break;
+            }
+            case InputEventType::MouseWheel: {
+                if (mouseEnabled) {
+                    outSnap.mouseWheelX += ev.wheelX;
+                    outSnap.mouseWheelY += ev.wheelY;
+                    if (pointerActive) {
+                        io.AddMouseWheelEvent(ev.wheelX, ev.wheelY);
+                    }
                 }
                 break;
             }
         }
+    }
+
+    if (mouseEnabled && g_imguiLmbDown && !sawLmbDownThisFrame && ((outSnap.mouseButtonsMask & 1U) == 0U)) {
+        io.AddMouseButtonEvent(0, false);
+        g_imguiLmbDown = false;
     }
 
     // Sync modifier keys cleanly with OS state
@@ -1220,12 +1595,6 @@ void DrainInputEventsToImGui(ImGuiIO& io,
 
     // Poll XInput gamepad (player 0) and feed Dear ImGui nav
     PollXInputToImGui(io, outSnap.gamepad);
-
-    // Optional read-only passthrough mouse snapshot (overlay NEVER hijacks mouse)
-    QueryReadOnlyMouseSnapshot(g_gameHwnd.load(std::memory_order_acquire),
-                               outSnap.mouseClientX,
-                               outSnap.mouseClientY,
-                               outSnap.mouseButtonsMask);
 }
 
 void DiscardQueuedInputEvents() noexcept {
@@ -1234,6 +1603,7 @@ void DiscardQueuedInputEvents() noexcept {
         g_eventQueue.clear();
     }
     std::memset(g_prevKeyDown, 0, sizeof(g_prevKeyDown));
+    g_imguiLmbDown = false;
 }
 
 void SyncCaptureState(bool wantCaptureKeyboard,
@@ -1245,7 +1615,7 @@ void SyncCaptureState(bool wantCaptureKeyboard,
     const bool effText = !forceRelease && wantTextInput;
 
     const bool prevKb = g_wantCaptureKeyboard.exchange(effKb, std::memory_order_acq_rel);
-    g_wantCaptureGamepad.store(effPad, std::memory_order_release);
+    const bool prevPad = g_wantCaptureGamepad.exchange(effPad, std::memory_order_acq_rel);
     const bool prevText = g_wantTextInput.exchange(effText, std::memory_order_acq_rel);
 
     if (prevKb && !effKb) {
@@ -1254,13 +1624,26 @@ void SyncCaptureState(bool wantCaptureKeyboard,
         g_swallowVkMask.store(0x07U, std::memory_order_release);
     }
 
+    if (forceRelease || effPad) {
+        UpdatePadSwallow(/*forceClear=*/true);
+    } else if (prevPad && !effPad) {
+        const uint32_t heldMask = QueryLiveXInputButtonsMask();
+        if (heldMask != 0U) {
+            g_swallowPadMask.store(heldMask, std::memory_order_release);
+            g_swallowPadArmedMs.store(GetTickCount64(), std::memory_order_release);
+        }
+    }
+    const bool padSwallowActive = !forceRelease && !effPad && UpdatePadSwallow(/*forceClear=*/false);
+
     if (prevText != effText || forceRelease) {
         RequestImeSync();
     }
 
     // Mute game pad input via sAppExt+0x2CD9 (OverlayActive) ONLY when capturing gamepad
-    // and window is focused — NEVER touches ForceShowCursor (+0x2C26) or sMouse (+0xE0)!
-    const bool wantPadMute = !forceRelease && effPad && g_focused.load(std::memory_order_acquire);
+    // (or draining trailing release of panel-close pad buttons) and window is focused
+    // — NEVER touches ForceShowCursor (+0x2C26) or sMouse (+0xE0)!
+    const bool wantPadMute =
+        !forceRelease && (effPad || padSwallowActive) && g_focused.load(std::memory_order_acquire);
     {
         std::lock_guard<std::mutex> lk(g_overlayMuteMx);
         ApplyOverlayActiveMuteSEH(g_exeBase,
@@ -1268,6 +1651,23 @@ void SyncCaptureState(bool wantCaptureKeyboard,
                                   g_overlayMuteApplied,
                                   g_savedOverlayActive);
     }
+}
+
+bool HasPendingPadSwallow() noexcept {
+    return g_swallowPadMask.load(std::memory_order_acquire) != 0U;
+}
+
+void TickPendingPadSwallow() noexcept {
+    if (!HasPendingPadSwallow()) return;
+    const bool effPad = g_wantCaptureGamepad.load(std::memory_order_acquire);
+    const bool padSwallowActive = !effPad && UpdatePadSwallow(/*forceClear=*/false);
+    const bool wantPadMute =
+        (effPad || padSwallowActive) && g_focused.load(std::memory_order_acquire);
+    std::lock_guard<std::mutex> lk(g_overlayMuteMx);
+    ApplyOverlayActiveMuteSEH(g_exeBase,
+                              wantPadMute,
+                              g_overlayMuteApplied,
+                              g_savedOverlayActive);
 }
 
 void ApplyKeyboardBlockOnMove(std::uintptr_t sKb,

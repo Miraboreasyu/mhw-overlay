@@ -82,5 +82,37 @@ if errorlevel 1 exit /b 1
 if errorlevel 1 exit /b 1
 
 echo.
+echo ===== [5/5] Headless Dear ImGui Scroll Regression Suite (test_overlay_scroll.cpp) =====
+cl.exe /nologo /std:c++17 /O2 /MT /EHsc /GR- /W3 /utf-8 ^
+    /D "WIN32" /D "NDEBUG" /D "NOMINMAX" ^
+    /I "%ROOT%third_party\imgui" ^
+    "%ROOT%third_party\imgui\imgui.cpp" ^
+    "%ROOT%third_party\imgui\imgui_draw.cpp" ^
+    "%ROOT%third_party\imgui\imgui_tables.cpp" ^
+    "%ROOT%third_party\imgui\imgui_widgets.cpp" ^
+    /c /Fo"%OUTDIR%\\"
+if errorlevel 1 exit /b 1
+
+cl.exe /nologo /std:c++17 /O2 /MT /EHsc /GR- /W4 /WX /utf-8 ^
+    /D "WIN32" /D "NDEBUG" /D "NOMINMAX" ^
+    /I "%INCDIR%" /I "%SRCDIR%" /I "%ROOT%third_party\imgui" /I "%TESTDIR%" ^
+    "%TESTDIR%\test_overlay_scroll.cpp" ^
+    "%SRCDIR%\overlay_hub.cpp" ^
+    "%SRCDIR%\overlay_state.cpp" ^
+    "%SRCDIR%\overlay_api_tex.cpp" ^
+    "%SRCDIR%\overlay_wndproc.cpp" ^
+    "%OUTDIR%\imgui.obj" ^
+    "%OUTDIR%\imgui_draw.obj" ^
+    "%OUTDIR%\imgui_tables.obj" ^
+    "%OUTDIR%\imgui_widgets.obj" ^
+    /Fe:"%OUTDIR%\test_overlay_scroll.exe" ^
+    /Fo"%OUTDIR%\\" ^
+    /link kernel32.lib user32.lib
+if errorlevel 1 exit /b 1
+
+"%OUTDIR%\test_overlay_scroll.exe"
+if errorlevel 1 exit /b 1
+
+echo.
 echo ===== ALL OVERLAY TESTS PASSED =====
 exit /b 0

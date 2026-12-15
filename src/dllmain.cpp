@@ -350,6 +350,7 @@ void RenderOverlayFrame(std::uintptr_t d3dRender, uint64_t frameIndex) noexcept 
 
     RenderFrameParams params{};
     if (!backend->QueryFrameInfo(reinterpret_cast<void*>(d3dRender), cfg.hdrWhiteNits, params)) {
+        UpdateInteractivePanelRect(false, 0.0f, 0.0f, 0.0f, 0.0f, 0U, 0U);
         if (g_lastCaptureActive) {
             SyncCaptureState(false, false, false, /*forceRelease=*/true);
             g_lastCaptureActive = false;
@@ -404,13 +405,15 @@ void RenderOverlayFrame(std::uintptr_t d3dRender, uint64_t frameIndex) noexcept 
                 effectiveScale);
     }
 
-    // 3. Drain Win32 POD keyboard/IME queue + poll XInput gamepad into ImGuiIO before NewFrame().
+    // 3. Drain Win32 POD keyboard/IME/mouse queue + poll XInput gamepad into ImGuiIO before NewFrame().
     const float deltaSec = ComputeDeltaSec();
+    const bool allowPanelMouse = state.IsPanelOpen() && !state.IsCleanScreenshotMode();
     FrameInputSnapshot inputSnap{};
     DrainInputEventsToImGui(ImGui::GetIO(),
                             params.backbufferWidth,
                             params.backbufferHeight,
                             deltaSec,
+                            allowPanelMouse,
                             inputSnap);
     state.UpdateFrameInput(inputSnap);
 
@@ -509,8 +512,11 @@ std::uint64_t __fastcall Hook_D3DPresent(std::uintptr_t d3dRender,
     if (!hasWork) {
         // Release any lingering capture state once when transitioning to idle.
         if (g_lastCaptureActive) {
-            SyncCaptureState(false, false, false, /*forceRelease=*/true);
+            UpdateInteractivePanelRect(false, 0.0f, 0.0f, 0.0f, 0.0f, 0U, 0U);
+            SyncCaptureState(false, false, false, /*forceRelease=*/false);
             g_lastCaptureActive = false;
+        } else if (HasPendingPadSwallow()) {
+            TickPendingPadSwallow();
         }
         // Lightweight gamepad toggle wake-up (LB+Back) while idle.
         const OverlayConfig cfg = state.GetConfig();

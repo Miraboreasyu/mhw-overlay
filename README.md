@@ -22,26 +22,30 @@ Unified pure-2D overlay middleware for **Monster Hunter: World — Iceborne** (S
   - **CJK-ready scaling**: Segoe UI + merged CJK system font fallback (`msyh`/`simhei`) with automatic resolution scaling.
 - **Minimal 2-Hook Surface & Broad Coexistence**:
   - Hooks only `cD3DRender::present` (`RVA 0x023AA290`) and `sKeyboard::move` (`RVA 0x022E74F0`) using atomic chained 5-byte `E9` detours.
-  - Bespoke Win32/XInput/IME bridge with zero `SetPropA("IMGUI_CONTEXT")` collisions (SPL-safe), WndProc cycle guard, `WM_KEYDOWN` + `WM_SYSKEYDOWN` (`Alt+key`) global hotkey routing (with 256-bit lock-free `sKeyboard::move` suppression for closed-panel `ConsumeKey` hotkeys and idle-to-active input queue flush), and zero `MtAllocator` usage (strict CRT heap).
-- **Keyboard + Gamepad Navigation Only (Zero Mouse Hijack)**:
-  - Native keyboard and XInput gamepad navigation (`ImGuiConfigFlags_NoMouse`); never touches `ForceShowCursor`, `sMouse`, or `WM_MOUSE*`.
+  - Bespoke Win32/XInput/IME bridge with zero `SetPropA("IMGUI_CONTEXT")` collisions (SPL-safe), WndProc cycle guard, `WM_KEYDOWN` + `WM_SYSKEYDOWN` (`Alt+key`) global hotkey routing (with 256-bit lock-free `sKeyboard::move` suppression for closed-panel `ConsumeKey` hotkeys, trailing gamepad release-swallow on panel close, and idle-to-active input queue flush), and zero `MtAllocator` usage (strict CRT heap).
+- **Keyboard + Gamepad Navigation + Panel-Scoped Mouse Scrolling & Clicks (Zero Cursor Hijack)**:
+  - Native keyboard and XInput gamepad navigation plus **panel-scoped mouse wheel, 14 px scrollbar thumb drag, and click interaction** strictly while the interactive drawer is open (and game text input is inactive).
+  - Keeps `ImGuiConfigFlags_NoMouseCursorChange` permanently active and never touches `sAppExt+0x2C26` (`ForceShowCursor`), `sMouse+0xE0`, or Win32 cursor visibility. Hidden center-pinned mouse-look coordinates are ignored unless actively dragging inside the drawer.
+  - `RenderOverlayHub` publishes the open drawer (and active popup) bounds in backbuffer pixel space via `UpdateInteractivePanelRect()`; only clicks inside that rectangle are captured, while clicks outside — and all mouse events when closed, Pinned Read-Only, or in Clean Screenshot mode — pass straight through to the game and other mods untouched.
+  - Multi-path `Content` scrolling: mouse scrollbar drag (even from `Sidebar` focus), mouse wheel (native ImGui wheel plus a zero-double-scroll fallback when hovered over `Sidebar` or hidden-cursor), Gamepad Right Stick vertical scroll, and keyboard/D-Pad `Up`/`Down`/`PageUp`/`PageDown` edge-scroll past trailing read-only text.
   - Exposes optional read-only `GetMouseState` so consumer mods can still implement their own mouse UI if desired.
-- **Pure-C11 ABI v1 (`include/mhw_overlay_api.h`, `runtimeBuild = 3`)**:
+- **Pure-C11 ABI v1 (`include/mhw_overlay_api.h`, `abiVersion = 1`, `runtimeBuild = 3`)**:
   - Single C export `MhwOverlay_GetApi` with base-offset `structSize` append-only forward/backward compatibility, Win32 macro-safe identifiers, and zero `<windows.h>` / DirectX / ImGui header dependencies.
 
 ---
 
 ## Controls (Two-Pane Focus State Machine)
 
-| Action | Keyboard | Gamepad (XInput) |
+| Action | Keyboard / Mouse | Gamepad (XInput) |
 | :--- | :--- | :--- |
 | Toggle Unified Panel *(auto-selects lowest-`sortOrder` tab)* | `F10` *(configurable)* | `LB + Back` *(configurable)* |
 | Preview Tabs *(in `Sidebar`)* | `Up` / `Down` | D-Pad / Left Stick `Up` / `Down` |
-| Enter Active Tab *(from `Sidebar` -> `Content`)* | `Right` / `Enter` / `Space` | `D-Pad Right` / `A` |
-| Navigate Widgets *(in `Content`)* | Arrow keys / `Tab` | D-Pad / Left Stick |
-| Activate / Confirm Widget *(in `Content`)* | `Enter` / `Space` | `A` |
+| Enter Active Tab *(from `Sidebar` -> `Content`)* | `Right` / `Enter` / `Space` / Click tab or `Content` pane | `D-Pad Right` / `A` |
+| Navigate Widgets *(in `Content`)* | Arrow keys / `Tab` / Left-Click | D-Pad / Left Stick / `A` |
+| Scroll `Content` Pane | Mouse Wheel / Scrollbar Thumb Drag / `Up`·`Down`·`PageUp`·`PageDown` edge-scroll | Right Stick `Up` / `Down`, D-Pad edge-scroll |
+| Activate / Confirm Widget *(in `Content`)* | `Enter` / `Space` / Left-Click | `A` |
 | Back to `Sidebar` *(in `Content`)* / Close *(in `Sidebar`)* | `Esc` | `B` |
-| Switch Tab Directly into `Content` | `Ctrl + Tab` / `Ctrl + Shift + Tab` | `LB` / `RB` |
+| Switch Tab Directly into `Content` | `Ctrl + Tab` / `Ctrl + Shift + Tab` / Click `Sidebar` tab | `LB` / `RB` |
 | Clean Screenshot (Hide All) | `ScrollLock` *(configurable)* | — |
 
 ---
@@ -121,7 +125,8 @@ build.bat
 :: Build and deploy to Steam nativePC\plugins\ (preserves existing mhw_overlay.ini)
 build.bat --deploy
 
-:: Run all 3 strict C11 ABI compilation modes + 7 offline unit test suites
+:: Run 3 strict C11 ABI compilation modes + 7 offline unit test groups (test_overlay_offline.cpp)
+:: + 6 headless Dear ImGui scroll regression tests (test_overlay_scroll.cpp)
 run_tests.bat
 
 :: Package clean game-loadable release zip (dist\mhw-overlay-v1.0.0-15.23.zip)
@@ -129,6 +134,11 @@ python tools\package_release.py --version 1.0.0
 ```
 
 To enable byte-exact 15.23 `.text` prologue/tail and hook-collision verification during offline tests, set `MHW_TEXT_BIN` to the path of your unpacked `text_1523.bin` before running `run_tests.bat`.
+
+Test coverage in `run_tests.bat`:
+- **`test_overlay_abi_c.c`** (3 modes): zero OS headers, `mhw_overlay_api.h` before `<windows.h>`, and after `<windows.h>` (`/TC /std:c11 /W4 /WX`, verifying `abiVersion = 1`, `runtimeBuild = 3`, struct offsets, and Win32 macro safety).
+- **`test_overlay_offline.cpp`** (7 groups): ABI validation, tab/layer registry & sorting, keyboard/gamepad/external capture + `FocusTabContent()`, hotkeys & conflict detection, INI round-trip, RGBA8 texture staging & stride unpacking, and 15.23 prologue/hook collision checks.
+- **`test_overlay_scroll.cpp`** (6 headless Dear ImGui tests): mouse scrollbar thumb drag (including from `Sidebar` focus), mouse wheel + hidden/sidebar fallback without double-scroll, keyboard `Up`/`Down` arrow edge-scroll, keyboard `PageDown`/`PageUp` edge-scroll without `ScrollToRectEx` snap-back, gamepad Right Stick scroll, and Pinned Read-Only scroll lock.
 
 ---
 
