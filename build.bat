@@ -31,6 +31,7 @@ set "ROOT=%~dp0"
 set "SRCDIR=%ROOT%src"
 set "INCDIR=%ROOT%include"
 set "IMGUIDIR=%ROOT%third_party\imgui"
+set "HOOKDIR=%ROOT%third_party\mhw_hook"
 set "OUTDIR=%ROOT%build"
 set "OBJIMG=%OUTDIR%\obj_imgui"
 set "OBJSRC=%OUTDIR%\obj_src"
@@ -59,7 +60,7 @@ echo.
 echo ===== [2/3] Compiling mhw_overlay sources (/W4 /WX) =====
 cl.exe /nologo /c /std:c++17 /O2 /MT /EHsc /GR- /MP /W4 /WX /utf-8 ^
     /D "WIN32" /D "NDEBUG" /D "_WINDOWS" /D "_USRDLL" /D "NOMINMAX" /D "MHW_OVERLAY_EXPORTS" ^
-    /I "%INCDIR%" /I "%SRCDIR%" /I "%IMGUIDIR%" ^
+    /I "%INCDIR%" /I "%SRCDIR%" /I "%IMGUIDIR%" /I "%HOOKDIR%\include" ^
     "%SRCDIR%\dllmain.cpp" ^
     "%SRCDIR%\overlay_hook.cpp" ^
     "%SRCDIR%\overlay_fonts.cpp" ^
@@ -71,6 +72,8 @@ cl.exe /nologo /c /std:c++17 /O2 /MT /EHsc /GR- /MP /W4 /WX /utf-8 ^
     "%SRCDIR%\overlay_api_ui.cpp" ^
     "%SRCDIR%\overlay_api_draw.cpp" ^
     "%SRCDIR%\overlay_api_tex.cpp" ^
+    "%HOOKDIR%\src\memory.cpp" ^
+    "%HOOKDIR%\src\detour.cpp" ^
     /Fo"%OBJSRC%\\"
 if errorlevel 1 exit /b 1
 
@@ -93,6 +96,8 @@ link.exe /nologo /DLL /OPT:REF /OPT:ICF ^
     "%OBJSRC%\overlay_api_ui.obj" ^
     "%OBJSRC%\overlay_api_draw.obj" ^
     "%OBJSRC%\overlay_api_tex.obj" ^
+    "%OBJSRC%\memory.obj" ^
+    "%OBJSRC%\detour.obj" ^
     kernel32.lib user32.lib gdi32.lib imm32.lib d3d11.lib d3d12.lib dxgi.lib
 if errorlevel 1 exit /b 1
 
